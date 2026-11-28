@@ -1,6 +1,9 @@
 import Foundation
 import Observation
+import os
 import PixerateAccount
+
+private let storeLogger = Logger(subsystem: "com.pixerate.PixerateStore", category: "Store")
 
 /// An app's Pro subscription: bought in the App Store without needing a Pixerate account, or
 /// held through a Pixerate account (Pixerate Pro, a complimentary grant).
@@ -9,7 +12,7 @@ import PixerateAccount
 /// identifies this Apple Account to the server (an *App Store customer*, the same on every
 /// device signed in to it), listens for renewals and Family Sharing changes, loads the
 /// products and fetches the entitlements. Then read `hasPro`, `proSource` and `supportId`,
-/// and send gated API calls through `authorizedRequest(path:method:body:)`.
+/// and send gated API calls through `sendAuthorized(path:method:body:timeout:isFeatureEnabled:)`.
 ///
 /// Call `accountDidChange()` after signing in to or out of Pixerate.
 @MainActor
@@ -30,17 +33,64 @@ public final class PixerateStore {
     /// Set when the server couldn't be reached and a verified App Store subscription on this
     /// device stands in for it.
     public private(set) var hasOfflinePro = false
+    /// Set when `configuration.trustLocalTestTransactions` is enabled and an active StoreKit
+    /// transaction from Xcode's `.storekit` environment unlocks Pro locally.
+    public private(set) var hasLocalTestPro = false
     public private(set) var isRefreshing = false
     public private(set) var isPurchasing = false
-    /// The last thing that went wrong, for the app to show.
+    /// Set after the server responds with HTTP 402 (`subscription_required`). Cleared by the
+    /// next refresh or a `2xx` gated request.
+    public private(set) var needsSubscription = false
+    /// Set after the server responds with HTTP 429 (`Retry-After`).
+    public private(set) var pausedUntil: Date?
+    /// The last user-facing error (`buy`, `restore`). Background refreshes record into
+    /// `backgroundError` instead so launch/refresh failures do not show unprompted UI errors.
     public var lastError: PixerateStoreError?
+    /// The most recent non-cancelled error from background work (`start`, `refreshEntitlements`,
+    /// `loadProducts`, customer session minting), for diagnostics.
+    public private(set) var backgroundError: PixerateStoreError?
 
-    /// The app's Pro is unlocked: its own entitlement or Pixerate Pro, or (offline) a verified
-    /// App Store subscription on this device.
+    /// Whether a `429` cooldown is currently active.
+    public var isRateLimited: Bool {
+        guard let pausedUntil else { return false }
+        return now() < pausedUntil
+    }
+
+    /// The app's Pro is unlocked: its own entitlement or Pixerate Pro, a local Xcode StoreKit
+    /// test transaction (when trusted), or (offline) a verified App Store subscription on this device.
     public var hasPro: Bool {
         entitlements.contains(configuration.appEntitlement)
             || entitlements.contains(PixerateEntitlement.pixeratePro)
+            || hasLocalTestPro
             || hasOfflinePro
+    }
+
+    /// Whether Pro is currently unlocked and neither expired nor latched by a `402` response.
+    public var hasActivePro: Bool {
+        guard hasPro, !needsSubscription else { return false }
+        let current = now()
+        let relevant = grants.filter {
+            $0.entitlement == configuration.appEntitlement || $0.entitlement == PixerateEntitlement.pixeratePro
+        }
+        if !relevant.isEmpty, relevant.allSatisfy({ $0.expiresAt != nil && $0.expiresAt! <= current }) {
+            return false
+        }
+        if let team = account?.activeTeam,
+           grants.isEmpty,
+           let complimentary = team.complimentary,
+           team.planId.isEmpty || team.planId == "free",
+           !complimentary.isActive(at: current) {
+            return false
+        }
+        return true
+    }
+
+    /// Expiry date for a complimentary grant, if present on the store grants or active team.
+    public var complimentaryExpiresAt: Date? {
+        if let grantExpiry = grants.first(where: \.isComplimentary)?.expiresAt {
+            return grantExpiry
+        }
+        return account?.activeTeam?.complimentary?.expiresAtDate
     }
 
     /// Where Pro comes from, for Settings. `nil` without Pro.
@@ -54,8 +104,14 @@ public final class PixerateStore {
         if relevant.contains(where: \.isComplimentary) { return .complimentary }
         if entitlements.contains(PixerateEntitlement.pixeratePro) { return .pixeratePro }
         if entitlements.contains(configuration.appEntitlement) { return .plan }
+        if hasLocalTestPro { return .appStore(familyShared: localTestFamilyShared) }
         if hasOfflinePro { return .offline }
         return nil
+    }
+
+    /// Whether `source` is managed through App Store subscriptions.
+    public static func isManagedInAppStore(_ source: PixerateProSource?) -> Bool {
+        source?.isManagedInAppStore == true
     }
 
     /// Purchases can be offered.
@@ -68,6 +124,8 @@ public final class PixerateStore {
     @ObservationIgnored private var session: PixerateCustomerSession?
     @ObservationIgnored private var updatesTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var hasLoadedEntitlements = false
+    @ObservationIgnored private var localTestFamilyShared = false
 
     public init(
         configuration: PixerateStoreConfiguration,
@@ -92,6 +150,10 @@ public final class PixerateStore {
 
     /// Sets everything up. Safe to call more than once; later calls only refresh.
     public func start() async {
+        if lastError?.isCancellation == true {
+            lastError = nil
+        }
+        resetRefusals()
         guard !started else {
             await refreshEntitlements()
             return
@@ -102,7 +164,7 @@ public final class PixerateStore {
         if distribution == .appStore {
             listenForUpdates()
             for transaction in await storeKit.unfinishedTransactions() {
-                await handle(transaction, finish: true)
+                await handle(transaction, finish: true, refresh: false, userInitiated: false)
             }
             await loadProducts()
         }
@@ -111,13 +173,20 @@ public final class PixerateStore {
 
     /// Call after signing in to or out of Pixerate, or changing team.
     public func accountDidChange() async {
+        resetRefusals()
         await refreshEntitlements()
+    }
+
+    /// Clears `needsSubscription` and `pausedUntil` latches.
+    public func resetRefusals() {
+        needsSubscription = false
+        pausedUntil = nil
     }
 
     private func resolveDistribution() async -> PixerateDistribution {
         switch configuration.distributionMode {
         case .fixed(let distribution):
-            if distribution == .appStore { await ensureCustomerSession() }
+            if distribution == .appStore { await ensureCustomerSession(userInitiated: false) }
             return distribution
         case .automatic:
             #if os(macOS)
@@ -127,7 +196,7 @@ public final class PixerateStore {
             guard FileManager.default.fileExists(atPath: receipt.path) else { return .direct }
             #endif
             guard await storeKit.appTransactionJWS() != nil else { return .direct }
-            await ensureCustomerSession()
+            await ensureCustomerSession(userInitiated: false)
             return .appStore
         }
     }
@@ -138,7 +207,7 @@ public final class PixerateStore {
         updatesTask = Task { [weak self] in
             for await transaction in stream {
                 guard let self else { return }
-                await self.handle(transaction, finish: true)
+                await self.handle(transaction, finish: true, userInitiated: false)
             }
         }
     }
@@ -147,7 +216,7 @@ public final class PixerateStore {
         do {
             products = try await storeKit.products(for: configuration.productIds).sorted { $0.price < $1.price }
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: false)
         }
     }
 
@@ -155,14 +224,14 @@ public final class PixerateStore {
 
     /// Mints (or reuses) the App Store customer token. Returns whether one is available.
     @discardableResult
-    private func ensureCustomerSession(forceNew: Bool = false) async -> Bool {
+    private func ensureCustomerSession(forceNew: Bool = false, userInitiated: Bool = false) async -> Bool {
         if !forceNew, let session, session.isFresh(at: now()) { return true }
         guard let jws = await storeKit.appTransactionJWS() else { return session != nil }
         do {
             let body = try JSONSerialization.data(withJSONObject: ["appTransaction": jws])
             let (data, http) = try await transport.send(request(PixerateStoreAPI.appStoreSessionPath, method: "POST", body: body))
             guard (200..<300).contains(http.statusCode) else {
-                lastError = rejection(http.statusCode, data)
+                recordError(rejection(http.statusCode, data, path: PixerateStoreAPI.appStoreSessionPath), userInitiated: userInitiated)
                 return session != nil
             }
             let decoded = try JSONDecoder.pixerateStore.decode(AppStoreSessionResponse.self, from: data)
@@ -173,14 +242,15 @@ public final class PixerateStore {
             if supportId == nil { supportId = minted.customer.supportId }
             return true
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: userInitiated)
             return session != nil
         }
     }
 
     // MARK: - Purchases
 
-    /// Buys a product. Returns `true` once the server has accepted it.
+    /// Buys a product. Returns `true` once the server has accepted it (or unlocked locally for
+    /// trusted Xcode `.storekit` test transactions).
     @discardableResult
     public func buy(_ productId: String) async -> Bool {
         guard canPurchase else {
@@ -193,12 +263,12 @@ public final class PixerateStore {
         do {
             switch try await storeKit.purchase(productId: productId) {
             case .purchased(let transaction):
-                return await handle(transaction, finish: true)
+                return await handle(transaction, finish: true, userInitiated: true)
             case .pending, .cancelled:
                 return false
             }
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: true)
             return false
         }
     }
@@ -217,11 +287,11 @@ public final class PixerateStore {
         do {
             try await storeKit.sync()
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: true)
         }
-        await ensureCustomerSession()
+        await ensureCustomerSession(userInitiated: true)
         for transaction in await storeKit.currentEntitlements() where configuration.productIds.contains(transaction.productId) {
-            await handle(transaction, finish: false, refresh: false)
+            await handle(transaction, finish: false, refresh: false, userInitiated: true)
         }
         await refreshEntitlements()
         return hasPro
@@ -230,10 +300,19 @@ public final class PixerateStore {
     /// Sends one of the app's verified transactions to the server, then finishes it, but only
     /// after the server accepted it, so StoreKit delivers it again otherwise.
     @discardableResult
-    private func handle(_ transaction: PixerateStoreTransaction, finish: Bool, refresh: Bool = true) async -> Bool {
+    private func handle(_ transaction: PixerateStoreTransaction, finish: Bool, refresh: Bool = true, userInitiated: Bool) async -> Bool {
         guard configuration.productIds.contains(transaction.productId) else { return false }
-        guard await ensureCustomerSession(), let session else {
-            lastError = .unauthenticated
+
+        if configuration.trustLocalTestTransactions, transaction.isXcodeTestEnvironment {
+            hasLocalTestPro = true
+            localTestFamilyShared = transaction.isFamilyShared
+            needsSubscription = false
+            if finish { await transaction.finish() }
+            return true
+        }
+
+        guard await ensureCustomerSession(userInitiated: userInitiated), let session else {
+            recordError(.customerSessionUnavailable, userInitiated: userInitiated)
             return false
         }
         do {
@@ -242,10 +321,11 @@ public final class PixerateStore {
             req.setValue(session.token, forHTTPHeaderField: PixerateStoreAPI.customerHeader)
             let (data, http) = try await transport.send(req)
             guard (200..<300).contains(http.statusCode) else {
-                lastError = rejection(http.statusCode, data)
+                recordError(rejection(http.statusCode, data, path: PixerateStoreAPI.verifyPath), userInitiated: userInitiated)
                 return false
             }
             if finish { await transaction.finish() }
+            needsSubscription = false
             if let payload = try? JSONDecoder.pixerateStore.decode(PixerateEntitlements.self, from: data),
                !payload.entitlements.isEmpty || !payload.grants.isEmpty {
                 apply(payload)
@@ -254,7 +334,7 @@ public final class PixerateStore {
             }
             return true
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: userInitiated)
             return false
         }
     }
@@ -263,10 +343,17 @@ public final class PixerateStore {
 
     /// Fetches the entitlements for this App Store customer and the signed-in account.
     public func refreshEntitlements() async {
+        if lastError?.isCancellation == true {
+            lastError = nil
+        }
+        needsSubscription = false
+        defer { hasLoadedEntitlements = true }
+
         guard customerToken != nil || accountToken != nil else {
             apply(PixerateEntitlements(supportId: session?.customer.supportId, customer: session?.customer))
             // In the App Store build, no customer token means minting it failed (usually no
             // network), so a verified subscription on this device stands in.
+            await refreshLocalTestPro()
             await applyOfflineFallback(serverReachable: distribution != .appStore)
             return
         }
@@ -274,19 +361,41 @@ public final class PixerateStore {
         defer { isRefreshing = false }
         do {
             var (data, http) = try await transport.send(authorizedRequestUnchecked(PixerateStoreAPI.entitlementsPath, method: "GET"))
-            if http.statusCode == 401, distribution == .appStore, await ensureCustomerSession(forceNew: true) {
+            if http.statusCode == 401, distribution == .appStore, await ensureCustomerSession(forceNew: true, userInitiated: false) {
                 (data, http) = try await transport.send(authorizedRequestUnchecked(PixerateStoreAPI.entitlementsPath, method: "GET"))
             }
             guard (200..<300).contains(http.statusCode) else {
-                lastError = rejection(http.statusCode, data)
+                recordError(rejection(http.statusCode, data, path: PixerateStoreAPI.entitlementsPath), userInitiated: false)
+                await refreshLocalTestPro()
                 await applyOfflineFallback(serverReachable: http.statusCode < 500)
                 return
             }
+            backgroundError = nil
             apply(try JSONDecoder.pixerateStore.decode(PixerateEntitlements.self, from: data))
             hasOfflinePro = false
+            await refreshLocalTestPro()
         } catch {
-            lastError = .network(error.localizedDescription)
+            recordNetworkError(error, userInitiated: false)
+            await refreshLocalTestPro()
             await applyOfflineFallback(serverReachable: false)
+        }
+    }
+
+    private func refreshLocalTestPro() async {
+        guard configuration.trustLocalTestTransactions, distribution == .appStore else {
+            hasLocalTestPro = false
+            localTestFamilyShared = false
+            return
+        }
+        let date = now()
+        if let active = await storeKit.currentEntitlements().first(where: {
+            $0.isXcodeTestEnvironment && configuration.productIds.contains($0.productId) && $0.isActive(at: date)
+        }) {
+            hasLocalTestPro = true
+            localTestFamilyShared = active.isFamilyShared
+        } else {
+            hasLocalTestPro = false
+            localTestFamilyShared = false
         }
     }
 
@@ -344,7 +453,7 @@ public final class PixerateStore {
             throw PixerateStoreError.network(error.localizedDescription)
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw rejection(http.statusCode, data)
+            throw rejection(http.statusCode, data, path: PixerateStoreAPI.linkPath)
         }
         struct LinkResponse: Decodable { var customer: PixerateAppStoreCustomer? }
         if let linked = try? JSONDecoder.pixerateStore.decode(LinkResponse.self, from: data).customer {
@@ -354,6 +463,97 @@ public final class PixerateStore {
     }
 
     // MARK: - Requests
+
+    /// Sends an entitlement-gated request carrying the App Store customer header (when available)
+    /// and the Pixerate account bearer key (when signed in), and returns the response body.
+    ///
+    /// Pre-flight checks refuse without hitting the network when:
+    /// - `isFeatureEnabled()` returns `false` (`.featureOff`)
+    /// - neither an App Store customer session nor a Pixerate account token exists (`.signedOut`)
+    /// - Pro is not unlocked or is expired / `402`-latched (`.subscriptionRequired`)
+    /// - a `429 Retry-After` cooldown is still active (`.rateLimited(until:)`)
+    ///
+    /// Responses handle `401` (sign out rejected account token and refresh), `402` (latch
+    /// `needsSubscription`), and `429` (`Retry-After` cooldown in `pausedUntil`).
+    public func sendAuthorized(
+        path: String,
+        method: String = "POST",
+        body: Data? = nil,
+        timeout: TimeInterval? = nil,
+        isFeatureEnabled: () -> Bool = { true }
+    ) async throws -> Data {
+        guard isFeatureEnabled() else { throw PixerateRequestRefusal.featureOff }
+        guard customerToken != nil || accountToken != nil else {
+            throw PixerateRequestRefusal.signedOut
+        }
+        if let account, account.token != nil, !account.isAuthenticated {
+            await account.restoreSession()
+            if !account.isAuthenticated && customer == nil && customerToken == nil {
+                throw PixerateRequestRefusal.signedOut
+            }
+        }
+        if !hasLoadedEntitlements {
+            await refreshEntitlements()
+        }
+        guard hasActivePro else {
+            throw PixerateRequestRefusal.subscriptionRequired
+        }
+        if let pausedUntil {
+            if now() < pausedUntil {
+                throw PixerateRequestRefusal.rateLimited(until: pausedUntil)
+            }
+            self.pausedUntil = nil
+        }
+
+        var req: URLRequest
+        do {
+            req = try authorizedRequest(path: path, method: method, body: body)
+        } catch {
+            throw PixerateRequestRefusal.signedOut
+        }
+        if let timeout {
+            req.timeoutInterval = timeout
+        }
+
+        let (data, http) = try await transport.send(req)
+        switch http.statusCode {
+        case 200..<300:
+            needsSubscription = false
+            return data
+        case 401:
+            account?.signOut()
+            hasLoadedEntitlements = false
+            await accountDidChange()
+            throw PixerateRequestRefusal.signedOut
+        case 402:
+            needsSubscription = true
+            throw PixerateRequestRefusal.subscriptionRequired
+        case 429:
+            let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init) ?? 30
+            let until = now().addingTimeInterval(max(1, seconds))
+            pausedUntil = until
+            throw PixerateRequestRefusal.rateLimited(until: until)
+        default:
+            let decoded = try? JSONDecoder().decode(ServerErrorBody.self, from: data)
+            throw PixerateRequestRefusal.failed(status: http.statusCode, message: decoded?.resolvedMessage)
+        }
+    }
+
+    /// Convenience wrapper around `sendAuthorized(path:method:body:timeout:isFeatureEnabled:)` for JSON `POST` calls.
+    public func post(
+        path: String,
+        body: Data,
+        timeout: TimeInterval? = nil,
+        isFeatureEnabled: () -> Bool = { true }
+    ) async throws -> Data {
+        try await sendAuthorized(
+            path: path,
+            method: "POST",
+            body: body,
+            timeout: timeout,
+            isFeatureEnabled: isFeatureEnabled
+        )
+    }
 
     /// A request to the Pixerate server carrying the App Store customer token and, when signed
     /// in, the account's key, so gated endpoints see both. Throws `.unauthenticated` with
@@ -387,13 +587,34 @@ public final class PixerateStore {
         return req
     }
 
-    private func rejection(_ status: Int, _ data: Data) -> PixerateStoreError {
+    private func recordNetworkError(_ error: any Error, userInitiated: Bool) {
+        if PixerateStoreError.isCancellation(error) {
+            return
+        }
+        recordError(.network(error.localizedDescription), userInitiated: userInitiated)
+    }
+
+    private func recordError(_ error: PixerateStoreError, userInitiated: Bool) {
+        if error.isCancellation {
+            return
+        }
+        if userInitiated {
+            lastError = error
+        } else {
+            backgroundError = error
+        }
+    }
+
+    private func rejection(_ status: Int, _ data: Data, path: String) -> PixerateStoreError {
         let body = try? JSONDecoder().decode(ServerErrorBody.self, from: data)
-        switch (status, body?.code) {
+        let message = body?.resolvedMessage
+        let code = body?.code
+        storeLogger.error("PixerateStore request failed: path=\(path, privacy: .public) status=\(status) code=\(code ?? "none", privacy: .public)")
+        switch (status, code) {
         case (409, "linked_elsewhere"): return .linkedElsewhere
         case (429, "relink_limited"): return .relinkLimited
-        case (401, _) where body?.code == nil || body?.code == "unauthenticated": return .unauthenticated
-        default: return .serverRejected(status: status, code: body?.code, message: body?.error)
+        case (401, _) where code == nil || code == "unauthenticated": return .unauthenticated
+        default: return .serverRejected(status: status, code: code, message: message)
         }
     }
 
@@ -413,6 +634,7 @@ public final class PixerateStore {
             sessionStore: InMemoryCustomerSessionStore()
         )
         store.started = true
+        store.hasLoadedEntitlements = true
         store.distribution = distribution
         store.products = products
         store.apply(entitlements)
