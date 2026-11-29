@@ -153,7 +153,8 @@ public final class PixerateStore {
         if lastError?.isCancellation == true {
             lastError = nil
         }
-        resetRefusals()
+        // `refreshEntitlements()` clears `needsSubscription`; a `429` cooldown is left alone so
+        // calling `start()` again (e.g. on every foreground) can't bypass `Retry-After`.
         guard !started else {
             await refreshEntitlements()
             return
@@ -473,7 +474,8 @@ public final class PixerateStore {
     /// - Pro is not unlocked or is expired / `402`-latched (`.subscriptionRequired`)
     /// - a `429 Retry-After` cooldown is still active (`.rateLimited(until:)`)
     ///
-    /// Responses handle `401` (sign out rejected account token and refresh), `402` (latch
+    /// Responses handle `401` (in the App Store build, mint a fresh customer token and retry once;
+    /// then sign out a rejected account key and refresh), `402` (latch
     /// `needsSubscription`), and `429` (`Retry-After` cooldown in `pausedUntil`).
     public func sendAuthorized(
         path: String,
@@ -485,6 +487,12 @@ public final class PixerateStore {
         guard isFeatureEnabled() else { throw PixerateRequestRefusal.featureOff }
         guard customerToken != nil || accountToken != nil else {
             throw PixerateRequestRefusal.signedOut
+        }
+        if let pausedUntil {
+            if now() < pausedUntil {
+                throw PixerateRequestRefusal.rateLimited(until: pausedUntil)
+            }
+            self.pausedUntil = nil
         }
         if let account, account.token != nil, !account.isAuthenticated {
             await account.restoreSession()
@@ -498,30 +506,35 @@ public final class PixerateStore {
         guard hasActivePro else {
             throw PixerateRequestRefusal.subscriptionRequired
         }
-        if let pausedUntil {
-            if now() < pausedUntil {
-                throw PixerateRequestRefusal.rateLimited(until: pausedUntil)
+
+        func makeRequest() throws -> URLRequest {
+            var req: URLRequest
+            do {
+                req = try authorizedRequest(path: path, method: method, body: body)
+            } catch {
+                throw PixerateRequestRefusal.signedOut
             }
-            self.pausedUntil = nil
+            if let timeout {
+                req.timeoutInterval = timeout
+            }
+            return req
         }
 
-        var req: URLRequest
-        do {
-            req = try authorizedRequest(path: path, method: method, body: body)
-        } catch {
-            throw PixerateRequestRefusal.signedOut
+        var (data, http) = try await transport.send(try makeRequest())
+        // A stale App Store customer token is the likelier cause of a 401 in the App Store
+        // build: mint a fresh one and retry once before blaming the account key.
+        if http.statusCode == 401, distribution == .appStore, customerToken != nil,
+           await ensureCustomerSession(forceNew: true, userInitiated: false) {
+            (data, http) = try await transport.send(try makeRequest())
         }
-        if let timeout {
-            req.timeoutInterval = timeout
-        }
-
-        let (data, http) = try await transport.send(req)
         switch http.statusCode {
         case 200..<300:
             needsSubscription = false
             return data
         case 401:
-            account?.signOut()
+            if accountToken != nil {
+                account?.signOut()
+            }
             hasLoadedEntitlements = false
             await accountDidChange()
             throw PixerateRequestRefusal.signedOut

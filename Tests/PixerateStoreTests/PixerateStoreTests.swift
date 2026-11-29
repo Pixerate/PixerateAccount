@@ -819,6 +819,59 @@ final class PixerateStoreTests: XCTestCase {
         XCTAssertFalse(account.isAuthenticated)
     }
 
+    func testSendAuthorized401RemintsCustomerSessionAndRetriesInAppStoreBuild() async throws {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var _mints = 0
+            var mints: Int { lock.withLock { _mints } }
+            func mint() -> Int { lock.withLock { _mints += 1; return _mints } }
+        }
+        let counter = Counter()
+        let transport = MockTransport { request in
+            switch request.url?.path {
+            case "/api/auth/app-store":
+                let n = counter.mint()
+                return (200, sessionJSON.replacingOccurrences(of: "pix_asc_token", with: "pix_asc_token_\(n)"))
+            case "/api/me/entitlements":
+                return (200, entitlementsJSON([PixerateEntitlement.swashPro]))
+            case "/api/agent/text-lead":
+                let token = request.value(forHTTPHeaderField: PixerateStoreAPI.customerHeader)
+                return token == "pix_asc_token_1" ? (401, #"{"error":"Unauthorized"}"#) : (200, #"{"ok":true}"#)
+            default:
+                return (404, "{}")
+            }
+        }
+        let store = makeStore(storeKit: FakeStoreKit(), transport: transport)
+        await store.start()
+        XCTAssertTrue(store.hasPro)
+
+        let data = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"ok":true}"#)
+        XCTAssertEqual(counter.mints, 2)
+        XCTAssertEqual(transport.requests(to: "/api/agent/text-lead").count, 2)
+    }
+
+    func testRepeatedStartKeepsRateLimitCooldown() async throws {
+        let transport = MockTransport.withHeaders { request in
+            switch request.url?.path {
+            case "/api/auth/app-store": return (200, [:], sessionJSON)
+            case "/api/me/entitlements": return (200, [:], entitlementsJSON([PixerateEntitlement.swashPro]))
+            case "/api/agent/text-lead": return (429, ["Retry-After": "60"], #"{"error":"Slow down"}"#)
+            default: return (404, [:], "{}")
+            }
+        }
+        let store = makeStore(storeKit: FakeStoreKit(), transport: transport)
+        await store.start()
+        _ = try? await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertTrue(store.isRateLimited)
+
+        await store.start()
+        XCTAssertTrue(store.isRateLimited)
+        let before = transport.requests(to: "/api/agent/text-lead").count
+        _ = try? await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(transport.requests(to: "/api/agent/text-lead").count, before)
+    }
+
     func testProSourceStatusTextAndManagedInAppStore() {
         XCTAssertEqual(PixerateProSource.appStore(familyShared: false).statusText(appProName: "Swash Pro"), "Swash Pro")
         XCTAssertEqual(PixerateProSource.appStore(familyShared: true).statusText(appProName: "Swash Pro"), "Swash Pro, shared by your family")
