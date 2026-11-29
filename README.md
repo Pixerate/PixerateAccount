@@ -46,13 +46,20 @@ await store.start()
 // After signing in or out
 await store.accountDidChange()
 
-// Calling a gated endpoint: carries the customer token and, when signed in, the account key
-let request = try store.authorizedRequest(path: "/api/agent/text-lead", body: body)
+// Calling a gated endpoint: verifies feature flag, Pro entitlement, 401/402/429 handling
+let data = try await store.post(path: "/api/agent/text-lead", body: body) { isFeatureOn }
 ```
+
+### Additional Store Helpers
+
+- **Server address resolution**: `PixerateStoreConfiguration.resolveBaseURL()` checks `PIXERATE_URL`, then `UserDefaults` (`pixerateBaseURL`), then `https://pixerate.com`.
+- **Subscription management**: `store.openManageSubscriptions()` opens `AppStore.showManageSubscriptions(in:)` on iOS/iPadOS and `https://apps.apple.com/account/subscriptions` on macOS.
+- **Status copy**: `PixerateProSource.statusText(appProName:)` and `PixerateProSource.isManagedInAppStore` provide shared Settings labels.
+- **Zero-network demos & previews**: `PixerateDemoMode.parse()` (`--demo-auth`, `--demo-pro`, `--demo-unauth`), `PixerateStore.demo(_:configuration:products:supportId:)`, `DemoStoreKitClient`, and `DemoPixerateURLProtocol` power offline previews, UI tests, and screenshot captures.
 
 SwiftUI: `PixerateProPaywall(store:title:features:termsURL:privacyURL:)` shows products, the Family Sharing note, Restore Purchases and the required terms and privacy links. With Pro it shows where Pro comes from instead.
 
-**Local testing.** Add a StoreKit configuration file to your app's scheme. On macOS, a debug build run from Xcode has no App Store receipt, so pass `distributionMode: .fixed(.appStore)` in debug builds (or behind your App Store build flag). `Tests/PixerateStoreTests/PixerateStoreTests.storekit` is a starting point: two family-shareable subscriptions in one group.
+**Local testing.** Add a StoreKit configuration file to your app's scheme. On macOS, a debug build run from Xcode has no App Store receipt, so pass `distributionMode: .fixed(.appStore)` in debug builds (or behind your App Store build flag). Verified transactions in the `.xcode` environment unlock Pro locally when `configuration.trustLocalTestTransactions` is enabled (the default in `DEBUG` builds, `false` in Release) without being sent to `/api/billing/apple/verify`. `Tests/PixerateStoreTests/PixerateStoreTests.storekit` is a starting point: two family-shareable subscriptions in one group.
 
 `PixerateStore.preview(...)` makes a store with fixed state for SwiftUI previews.
 

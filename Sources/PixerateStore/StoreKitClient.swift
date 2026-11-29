@@ -42,6 +42,8 @@ public struct PixerateStoreTransaction: Sendable {
     public var expirationDate: Date?
     public var revocationDate: Date?
     public var isFamilyShared: Bool
+    /// `true` when the transaction came from Xcode's local `.storekit` test environment.
+    public var isXcodeTestEnvironment: Bool
     /// Tells StoreKit the app has dealt with it.
     public var finish: @Sendable () async -> Void
 
@@ -53,6 +55,7 @@ public struct PixerateStoreTransaction: Sendable {
         expirationDate: Date? = nil,
         revocationDate: Date? = nil,
         isFamilyShared: Bool = false,
+        isXcodeTestEnvironment: Bool = false,
         finish: @escaping @Sendable () async -> Void = {}
     ) {
         self.id = id
@@ -62,6 +65,7 @@ public struct PixerateStoreTransaction: Sendable {
         self.expirationDate = expirationDate
         self.revocationDate = revocationDate
         self.isFamilyShared = isFamilyShared
+        self.isXcodeTestEnvironment = isXcodeTestEnvironment
         self.finish = finish
     }
 
@@ -183,6 +187,7 @@ public final class LiveStoreKitClient: PixerateStoreKitClient, @unchecked Sendab
             expirationDate: transaction.expirationDate,
             revocationDate: transaction.revocationDate,
             isFamilyShared: transaction.ownershipType == .familyShared,
+            isXcodeTestEnvironment: transaction.environment == .xcode,
             finish: { await transaction.finish() }
         )
     }

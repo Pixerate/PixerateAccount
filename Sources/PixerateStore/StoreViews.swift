@@ -1,9 +1,54 @@
+import StoreKit
 import SwiftUI
 #if os(macOS)
 import AppKit
 #elseif canImport(UIKit)
 import UIKit
 #endif
+
+extension PixerateStore {
+    /// Apple's subscription management URL (fallback on macOS or when no window scene is active).
+    public static let manageSubscriptionsURL = URL(string: "https://apps.apple.com/account/subscriptions")!
+
+    /// Opens App Store subscription management: `AppStore.showManageSubscriptions(in:)` on
+    /// iOS/iPadOS (falling back to `manageSubscriptionsURL`), and `manageSubscriptionsURL` on macOS.
+    @MainActor
+    public static func openManageSubscriptions(fallbackOpenURL: ((URL) -> Void)? = nil) async {
+        #if os(iOS)
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            do {
+                try await AppStore.showManageSubscriptions(in: scene)
+                return
+            } catch {
+                // Fall through to opening the web subscription management URL.
+            }
+        }
+        if let fallbackOpenURL {
+            fallbackOpenURL(manageSubscriptionsURL)
+        } else {
+            await UIApplication.shared.open(manageSubscriptionsURL)
+        }
+        #elseif os(macOS)
+        if let fallbackOpenURL {
+            fallbackOpenURL(manageSubscriptionsURL)
+        } else {
+            NSWorkspace.shared.open(manageSubscriptionsURL)
+        }
+        #endif
+    }
+
+    /// Convenience wrapper around `PixerateStore.openManageSubscriptions(fallbackOpenURL:)` for
+    /// SwiftUI button actions.
+    @MainActor
+    public func openManageSubscriptions(openURL: ((URL) -> Void)? = nil) {
+        Task { @MainActor in
+            await Self.openManageSubscriptions(fallbackOpenURL: openURL)
+        }
+    }
+}
 
 /// The Pro paywall: products with price and period, a Family Sharing note, Restore Purchases,
 /// and the app's terms and privacy links (App Review requires both on a subscription paywall).
@@ -66,8 +111,8 @@ public struct PixerateProPaywall: View {
                 .font(.footnote)
             }
 
-            if let error = store.lastError?.errorDescription {
-                Text(error).font(.footnote).foregroundStyle(.red)
+            if let error = store.lastError, !error.isCancellation, let text = error.errorDescription {
+                Text(text).font(.footnote).foregroundStyle(.red)
             }
         }
     }

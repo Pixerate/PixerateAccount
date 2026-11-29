@@ -10,10 +10,19 @@ import XCTest
 private final class MockTransport: PixerateHTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [URLRequest] = []
-    var handler: @Sendable (URLRequest) throws -> (Int, String)
+    var handler: @Sendable (URLRequest) throws -> (Int, [String: String], String)
 
     init(_ handler: @escaping @Sendable (URLRequest) throws -> (Int, String)) {
-        self.handler = handler
+        self.handler = { req in
+            let (status, body) = try handler(req)
+            return (status, [:], body)
+        }
+    }
+
+    static func withHeaders(_ handler: @escaping @Sendable (URLRequest) throws -> (Int, [String: String], String)) -> MockTransport {
+        let transport = MockTransport { _ in (200, "{}") }
+        transport.handler = handler
+        return transport
     }
 
     var requests: [URLRequest] { lock.withLock { _requests } }
@@ -21,8 +30,8 @@ private final class MockTransport: PixerateHTTPTransport, @unchecked Sendable {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         lock.withLock { _requests.append(request) }
-        let (status, body) = try handler(request)
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let (status, headers, body) = try handler(request)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
         return (Data(body.utf8), response)
     }
 }
@@ -268,9 +277,9 @@ final class PixerateStoreTests: XCTestCase {
         transport.handler = { [storeKit] request in
             if request.url?.path == "/api/billing/apple/verify" { storeKit.record("verify") }
             switch request.url?.path {
-            case "/api/auth/app-store": return (200, sessionJSON)
-            case "/api/billing/apple/verify": return (200, entitlementsJSON(["swash_pro"]))
-            default: return (200, entitlementsJSON([]))
+            case "/api/auth/app-store": return (200, [:], sessionJSON)
+            case "/api/billing/apple/verify": return (200, [:], entitlementsJSON(["swash_pro"]))
+            default: return (200, [:], entitlementsJSON([]))
             }
         }
         let store = makeStore(storeKit: storeKit, transport: transport)
@@ -506,9 +515,9 @@ final class PixerateStoreTests: XCTestCase {
         let transport = server()
         transport.handler = { request in
             switch request.url?.path {
-            case "/api/auth/app-store": return (200, sessionJSON)
-            case "/api/billing/apple/verify": return (200, entitlementsJSON(["swash_pro"]))
-            default: return (200, entitlementsJSON([]))
+            case "/api/auth/app-store": return (200, [:], sessionJSON)
+            case "/api/billing/apple/verify": return (200, [:], entitlementsJSON(["swash_pro"]))
+            default: return (200, [:], entitlementsJSON([]))
             }
         }
         let store = PixerateStore(
@@ -517,7 +526,8 @@ final class PixerateStoreTests: XCTestCase {
                 productIds: [monthly, yearly],
                 appEntitlement: PixerateEntitlement.swashPro,
                 bundleIdentifier: "com.pixerate.test",
-                distributionMode: .fixed(.appStore)
+                distributionMode: .fixed(.appStore),
+                trustLocalTestTransactions: false
             ),
             storeKit: client,
             transport: transport,
@@ -530,5 +540,376 @@ final class PixerateStoreTests: XCTestCase {
         XCTAssertEqual(transport.requests(to: "/api/billing/apple/verify").count, 1)
         let current = await client.currentEntitlements()
         XCTAssertTrue(current.contains { $0.productId == monthly })
+    }
+
+    // MARK: Error Clarity, Background Separation & Local Xcode Unlock (#5)
+
+    func testServerErrorBodyMessageAndGenericHTTPFormatting() throws {
+        let svelte404 = PixerateStoreError.serverRejected(status: 404, code: nil, message: "Not Found")
+        XCTAssertEqual(svelte404.errorDescription, "Pixerate couldn't complete the request (404: Not Found). Try again later.")
+
+        let bareStatus = PixerateStoreError.serverRejected(status: 500, code: "internal_error", message: nil)
+        XCTAssertEqual(bareStatus.errorDescription, "Pixerate couldn't complete the request (500, internal_error). Try again later.")
+
+        let explicit = PixerateStoreError.serverRejected(status: 400, code: "invalid_argument", message: "Nope")
+        XCTAssertEqual(explicit.errorDescription, "Nope")
+    }
+
+    func testCustomerSessionFailureDuringBuySetsCustomerSessionUnavailable() async {
+        let storeKit = FakeStoreKit()
+        storeKit.outcome = .purchased(storeKit.transaction(monthly, id: 12))
+        let transport = MockTransport.withHeaders { request in
+            if request.url?.path == "/api/auth/app-store" {
+                return (404, [:], #"{"message":"Not Found"}"#)
+            }
+            return (200, [:], entitlementsJSON([]))
+        }
+        let store = makeStore(storeKit: storeKit, transport: transport)
+        await store.start()
+        // Background start() error goes to backgroundError, not lastError.
+        XCTAssertNil(store.lastError)
+        XCTAssertEqual(store.backgroundError, .serverRejected(status: 404, code: nil, message: "Not Found"))
+        XCTAssertEqual(store.backgroundError?.errorDescription, "Pixerate couldn't complete the request (404: Not Found). Try again later.")
+
+        let bought = await store.buy(monthly)
+        XCTAssertFalse(bought)
+        XCTAssertEqual(store.lastError, .customerSessionUnavailable)
+    }
+
+    func testCancelledRequestsDoNotSetErrorsAndRefreshClearsStaleCancellation() async {
+        let storeKit = FakeStoreKit()
+        let transport = MockTransport { _ in throw URLError(.cancelled) }
+        let store = makeStore(storeKit: storeKit, transport: transport)
+
+        await store.start()
+        XCTAssertNil(store.lastError)
+        XCTAssertNil(store.backgroundError)
+
+        store.lastError = .network("cancelled")
+        await store.refreshEntitlements()
+        XCTAssertNil(store.lastError)
+
+        store.lastError = .serverRejected(status: 400, code: nil, message: "Real user error")
+        await store.refreshEntitlements()
+        XCTAssertEqual(store.lastError, .serverRejected(status: 400, code: nil, message: "Real user error"))
+    }
+
+    func testXcodeTestEnvironmentUnlocksProLocallyWithoutSendingToServer() async {
+        let storeKit = FakeStoreKit()
+        let xcodeTx = PixerateStoreTransaction(
+            id: 55,
+            originalId: 55,
+            productId: monthly,
+            jwsRepresentation: "jws_xcode_local",
+            isFamilyShared: false,
+            isXcodeTestEnvironment: true,
+            finish: { [storeKit] in storeKit.record("finish 55") }
+        )
+        storeKit.outcome = .purchased(xcodeTx)
+        let transport = server(entitlements: [])
+        let store = PixerateStore(
+            configuration: PixerateStoreConfiguration(
+                baseURL: URL(string: "https://pixerate.test")!,
+                productIds: [monthly, yearly],
+                appEntitlement: PixerateEntitlement.swashPro,
+                bundleIdentifier: "com.pixerate.test",
+                distributionMode: .fixed(.appStore),
+                trustLocalTestTransactions: true
+            ),
+            storeKit: storeKit,
+            transport: transport,
+            sessionStore: InMemoryCustomerSessionStore()
+        )
+        await store.start()
+        let bought = await store.buy(monthly)
+
+        XCTAssertTrue(bought)
+        XCTAssertTrue(store.hasPro)
+        XCTAssertTrue(store.hasLocalTestPro)
+        XCTAssertEqual(store.proSource, .appStore(familyShared: false))
+        XCTAssertTrue(storeKit.events.contains("finish 55"))
+        XCTAssertTrue(transport.requests(to: "/api/billing/apple/verify").isEmpty)
+    }
+
+    // MARK: Base URL, Gated Requests (401/402/429), Status Copy & Demo (#6)
+
+    func testResolveBaseURLPrecedence() {
+        let suite = "PixerateStoreTests.resolveBaseURL"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(
+            PixerateStoreConfiguration.resolveBaseURL(environment: [:], defaults: defaults).absoluteString,
+            "https://pixerate.com"
+        )
+        defaults.set("http://localhost:5173", forKey: PixerateServerDefaults.baseURLDefaultsKey)
+        XCTAssertEqual(
+            PixerateStoreConfiguration.resolveBaseURL(environment: [:], defaults: defaults).absoluteString,
+            "http://localhost:5173"
+        )
+        XCTAssertEqual(
+            PixerateStoreConfiguration.resolveBaseURL(
+                environment: ["PIXERATE_URL": " https://staging.pixerate.test "],
+                defaults: defaults
+            ).absoluteString,
+            "https://staging.pixerate.test"
+        )
+        XCTAssertEqual(
+            PixerateStoreConfiguration.resolveBaseURL(
+                environment: ["PIXERATE_URL": "not a url"],
+                defaults: defaults
+            ).absoluteString,
+            "http://localhost:5173"
+        )
+        defaults.set("ftp://example.com", forKey: PixerateServerDefaults.baseURLDefaultsKey)
+        XCTAssertEqual(
+            PixerateStoreConfiguration.resolveBaseURL(environment: [:], defaults: defaults).absoluteString,
+            "https://pixerate.com"
+        )
+    }
+
+    func testGatedRequestsHandle401402429AndPreFlightChecks() async throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _now = Date(timeIntervalSince1970: 1_800_000_000)
+            private var _endpointReply: (Int, [String: String], String) = (200, [:], #"{"ok":true}"#)
+            private var _entitlements: String
+
+            init(_ entitlements: String) {
+                self._entitlements = entitlements
+            }
+
+            var now: Date {
+                get { lock.withLock { _now } }
+                set { lock.withLock { _now = newValue } }
+            }
+            var endpointReply: (Int, [String: String], String) {
+                get { lock.withLock { _endpointReply } }
+                set { lock.withLock { _endpointReply = newValue } }
+            }
+            var entitlements: String {
+                get { lock.withLock { _entitlements } }
+                set { lock.withLock { _entitlements = newValue } }
+            }
+        }
+
+        final class TeamsProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let body = #"{"user":{"id":"u1","email":"a@example.com"},"defaultTeamId":"t1","teams":[{"id":"t1","name":"Personal","ownerId":"u1","planId":"pro"}]}"#
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        let state = State(entitlementsJSON(["swash_pro"], source: "plan", ownership: nil))
+        let accountSessionConfig = URLSessionConfiguration.ephemeral
+        accountSessionConfig.protocolClasses = [TeamsProtocol.self]
+        let accountSession = URLSession(configuration: accountSessionConfig)
+
+        let account = PixerateAccountClient(
+            baseURL: URL(string: "https://pixerate.test")!,
+            tokenStore: InMemoryTokenStore(token: "pix_live_key"),
+            session: accountSession
+        )
+
+        let transport = MockTransport.withHeaders { request in
+            switch request.url?.path {
+            case "/api/me/entitlements":
+                return (200, [:], state.entitlements)
+            case "/api/agent/text-lead":
+                return state.endpointReply
+            default:
+                return (404, [:], "{}")
+            }
+        }
+
+        let store = PixerateStore(
+            configuration: PixerateStoreConfiguration(
+                baseURL: URL(string: "https://pixerate.test")!,
+                productIds: [monthly, yearly],
+                appEntitlement: PixerateEntitlement.swashPro,
+                bundleIdentifier: "com.pixerate.test",
+                distributionMode: .fixed(.direct)
+            ),
+            account: account,
+            storeKit: FakeStoreKit(),
+            transport: transport,
+            sessionStore: InMemoryCustomerSessionStore(),
+            now: { state.now }
+        )
+
+        // Feature off blocks before network.
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8), isFeatureEnabled: { false })
+            XCTFail("expected featureOff")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .featureOff)
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+
+        // Happy path refreshes entitlements and posts.
+        let ok = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(String(decoding: ok, as: UTF8.self), #"{"ok":true}"#)
+
+        // 402 latches needsSubscription until next refresh.
+        state.endpointReply = (402, [:], #"{"error":"Subscription required","code":"subscription_required"}"#)
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("expected subscriptionRequired")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .subscriptionRequired)
+        }
+        XCTAssertTrue(store.needsSubscription)
+        XCTAssertFalse(store.hasActivePro)
+
+        let countBeforeLatched = transport.requests.count
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("expected subscriptionRequired while latched")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .subscriptionRequired)
+        }
+        XCTAssertEqual(transport.requests.count, countBeforeLatched)
+
+        state.endpointReply = (200, [:], #"{"ok":true}"#)
+        await store.refreshEntitlements()
+        XCTAssertFalse(store.needsSubscription)
+
+        // 429 sets pausedUntil cooldown from Retry-After.
+        state.endpointReply = (429, ["Retry-After": "30"], #"{"error":"Slow down"}"#)
+        let expectedUntil = state.now.addingTimeInterval(30)
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("expected rateLimited")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .rateLimited(until: expectedUntil))
+        }
+        XCTAssertTrue(store.isRateLimited)
+
+        let countBeforeCooldown = transport.requests.count
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("expected rateLimited during cooldown")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .rateLimited(until: expectedUntil))
+        }
+        XCTAssertEqual(transport.requests.count, countBeforeCooldown)
+
+        state.now = state.now.addingTimeInterval(31)
+        state.endpointReply = (200, [:], #"{"ok":true}"#)
+        _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertNil(store.pausedUntil)
+
+        // 401 signs out the rejected account key and refreshes entitlements.
+        state.entitlements = entitlementsJSON([])
+        state.endpointReply = (401, [:], #"{"error":"Unauthorized"}"#)
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("expected signedOut")
+        } catch let error as PixerateRequestRefusal {
+            XCTAssertEqual(error, .signedOut)
+        }
+        XCTAssertNil(account.token)
+        XCTAssertFalse(account.isAuthenticated)
+    }
+
+    func testSendAuthorized401RemintsCustomerSessionAndRetriesInAppStoreBuild() async throws {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var _mints = 0
+            var mints: Int { lock.withLock { _mints } }
+            func mint() -> Int { lock.withLock { _mints += 1; return _mints } }
+        }
+        let counter = Counter()
+        let transport = MockTransport { request in
+            switch request.url?.path {
+            case "/api/auth/app-store":
+                let n = counter.mint()
+                return (200, sessionJSON.replacingOccurrences(of: "pix_asc_token", with: "pix_asc_token_\(n)"))
+            case "/api/me/entitlements":
+                return (200, entitlementsJSON([PixerateEntitlement.swashPro]))
+            case "/api/agent/text-lead":
+                let token = request.value(forHTTPHeaderField: PixerateStoreAPI.customerHeader)
+                return token == "pix_asc_token_1" ? (401, #"{"error":"Unauthorized"}"#) : (200, #"{"ok":true}"#)
+            default:
+                return (404, "{}")
+            }
+        }
+        let store = makeStore(storeKit: FakeStoreKit(), transport: transport)
+        await store.start()
+        XCTAssertTrue(store.hasPro)
+
+        let data = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"ok":true}"#)
+        XCTAssertEqual(counter.mints, 2)
+        XCTAssertEqual(transport.requests(to: "/api/agent/text-lead").count, 2)
+    }
+
+    func testRepeatedStartKeepsRateLimitCooldown() async throws {
+        let transport = MockTransport.withHeaders { request in
+            switch request.url?.path {
+            case "/api/auth/app-store": return (200, [:], sessionJSON)
+            case "/api/me/entitlements": return (200, [:], entitlementsJSON([PixerateEntitlement.swashPro]))
+            case "/api/agent/text-lead": return (429, ["Retry-After": "60"], #"{"error":"Slow down"}"#)
+            default: return (404, [:], "{}")
+            }
+        }
+        let store = makeStore(storeKit: FakeStoreKit(), transport: transport)
+        await store.start()
+        _ = try? await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertTrue(store.isRateLimited)
+
+        await store.start()
+        XCTAssertTrue(store.isRateLimited)
+        let before = transport.requests(to: "/api/agent/text-lead").count
+        _ = try? await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(transport.requests(to: "/api/agent/text-lead").count, before)
+    }
+
+    func testProSourceStatusTextAndManagedInAppStore() {
+        XCTAssertEqual(PixerateProSource.appStore(familyShared: false).statusText(appProName: "Swash Pro"), "Swash Pro")
+        XCTAssertEqual(PixerateProSource.appStore(familyShared: true).statusText(appProName: "Swash Pro"), "Swash Pro, shared by your family")
+        XCTAssertEqual(PixerateProSource.pixeratePro.statusText(appProName: "Swash Pro"), "Included with Pixerate Pro")
+        XCTAssertEqual(PixerateProSource.complimentary.statusText(appProName: "Swash Pro"), "Complimentary")
+        XCTAssertTrue(PixerateStore.isManagedInAppStore(.appStore(familyShared: false)))
+        XCTAssertFalse(PixerateStore.isManagedInAppStore(.pixeratePro))
+    }
+
+    func testDemoModeParsingAndEnvironments() async {
+        XCTAssertEqual(PixerateDemoMode.parse(arguments: ["App", "--demo-auth"]), .auth)
+        XCTAssertEqual(PixerateDemoMode.parse(arguments: ["App", "--demo-pro"]), .pro)
+        XCTAssertEqual(PixerateDemoMode.parse(arguments: ["App", "--demo-unauth"]), .unauth)
+        XCTAssertNil(PixerateDemoMode.parse(arguments: ["App"]))
+
+        let config = PixerateStoreConfiguration(
+            productIds: [monthly, yearly],
+            appEntitlement: PixerateEntitlement.swashPro,
+            bundleIdentifier: "com.pixerate.test.demo"
+        )
+
+        let authEnv = PixerateStore.demo(.auth, configuration: config, supportId: "DEMO-1111")
+        await authEnv.account.restoreSession()
+        await authEnv.store.start()
+        XCTAssertTrue(authEnv.account.isAuthenticated)
+        XCTAssertTrue(authEnv.store.hasPro)
+        XCTAssertEqual(authEnv.store.supportId, "DEMO-1111")
+
+        let proEnv = PixerateStore.demo(.pro, configuration: config, supportId: "DEMO-2222")
+        await proEnv.store.start()
+        XCTAssertFalse(proEnv.account.isAuthenticated)
+        XCTAssertTrue(proEnv.store.hasPro)
+        XCTAssertEqual(proEnv.store.proSource, .appStore(familyShared: false))
+        XCTAssertEqual(proEnv.store.supportId, "DEMO-2222")
+
+        let unauthEnv = PixerateStore.demo(.unauth, configuration: config, supportId: "DEMO-3333")
+        await unauthEnv.store.start()
+        XCTAssertFalse(unauthEnv.account.isAuthenticated)
+        XCTAssertFalse(unauthEnv.store.hasPro)
     }
 }
