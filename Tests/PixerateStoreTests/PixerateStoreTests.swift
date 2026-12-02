@@ -255,6 +255,112 @@ final class PixerateStoreTests: XCTestCase {
         XCTAssertEqual(store.proSource, .offline)
     }
 
+    /// A launch offline unlocks Pro from the subscription on this device but has no customer
+    /// session: once the network is back, the store mints one (not before
+    /// `sessionRecoveryInterval`) instead of refusing every gated request as signed out.
+    func testAStoreThatStartedOfflineMintsItsSessionOnceTheNetworkIsBack() async throws {
+        final class World: @unchecked Sendable {
+            let lock = NSLock()
+            var _online = false
+            var _now = Date(timeIntervalSince1970: 1_800_000_000)
+            var online: Bool { get { lock.withLock { _online } } set { lock.withLock { _online = newValue } } }
+            var now: Date { get { lock.withLock { _now } } set { lock.withLock { _now = newValue } } }
+        }
+        let world = World()
+        let storeKit = FakeStoreKit()
+        storeKit.current = [storeKit.transaction(monthly, expires: Date(timeIntervalSince1970: 1_900_000_000))]
+        let transport = MockTransport { request in
+            guard world.online else { throw URLError(.notConnectedToInternet) }
+            switch request.url?.path {
+            case "/api/auth/app-store": return (200, sessionJSON)
+            case "/api/me/entitlements": return (200, entitlementsJSON([PixerateEntitlement.swashPro]))
+            case "/api/agent/text-lead":
+                return request.value(forHTTPHeaderField: PixerateStoreAPI.customerHeader) == "pix_asc_token"
+                    ? (200, #"{"ok":true}"#) : (401, #"{"error":"Unauthorized"}"#)
+            default: return (404, "{}")
+            }
+        }
+        let store = PixerateStore(
+            configuration: PixerateStoreConfiguration(
+                baseURL: URL(string: "https://pixerate.test")!,
+                productIds: [monthly, yearly],
+                appEntitlement: PixerateEntitlement.swashPro,
+                bundleIdentifier: "com.pixerate.test",
+                distributionMode: .fixed(.appStore)
+            ),
+            storeKit: storeKit,
+            transport: transport,
+            sessionStore: InMemoryCustomerSessionStore(),
+            now: { world.now }
+        )
+
+        await store.start()
+        XCTAssertTrue(store.hasActivePro)
+        XCTAssertEqual(store.proSource, .offline)
+        let attemptsAtLaunch = transport.requests(to: "/api/auth/app-store").count
+        XCTAssertEqual(attemptsAtLaunch, 1, "the launch tried once, offline")
+
+        // Back online, but straight after the failed mint: refused without asking again
+        world.online = true
+        do {
+            _ = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+            XCTFail("Expected a refusal inside the recovery interval")
+        } catch PixerateRequestRefusal.signedOut {
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+        XCTAssertEqual(transport.requests(to: "/api/auth/app-store").count, attemptsAtLaunch)
+
+        // Later: the session is minted, entitlements come from the server, and the request goes
+        world.now = world.now.addingTimeInterval(PixerateStore.sessionRecoveryInterval + 1)
+        let data = try await store.post(path: "/api/agent/text-lead", body: Data("{}".utf8))
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"ok":true}"#)
+        XCTAssertEqual(transport.requests(to: "/api/auth/app-store").count, attemptsAtLaunch + 1)
+        XCTAssertFalse(store.hasOfflinePro)
+        XCTAssertEqual(store.proSource, .appStore(familyShared: false))
+    }
+
+    /// A refresh also mints the missing session once the interval has passed, and only in the
+    /// App Store build.
+    func testRefreshMintsAMissingSessionInTheAppStoreBuildOnly() async throws {
+        final class Clock: @unchecked Sendable {
+            let lock = NSLock()
+            var _now = Date(timeIntervalSince1970: 1_800_000_000)
+            var now: Date { get { lock.withLock { _now } } set { lock.withLock { _now = newValue } } }
+        }
+        for distribution in [PixerateDistribution.appStore, .direct] {
+            let clock = Clock()
+            let storeKit = FakeStoreKit()
+            storeKit.appTransaction = nil
+            let transport = server(entitlements: [PixerateEntitlement.swashPro])
+            let store = PixerateStore(
+                configuration: PixerateStoreConfiguration(
+                    baseURL: URL(string: "https://pixerate.test")!,
+                    productIds: [monthly, yearly],
+                    appEntitlement: PixerateEntitlement.swashPro,
+                    bundleIdentifier: "com.pixerate.test",
+                    distributionMode: .fixed(distribution)
+                ),
+                storeKit: storeKit,
+                transport: transport,
+                sessionStore: InMemoryCustomerSessionStore(),
+                now: { clock.now }
+            )
+            await store.start()
+            XCTAssertTrue(transport.requests(to: "/api/auth/app-store").isEmpty, "\(distribution): no app transaction yet")
+
+            storeKit.appTransaction = "app-transaction-jws"
+            await store.refreshEntitlements()
+            XCTAssertTrue(transport.requests(to: "/api/auth/app-store").isEmpty, "\(distribution): inside the interval")
+
+            clock.now = clock.now.addingTimeInterval(PixerateStore.sessionRecoveryInterval + 1)
+            await store.refreshEntitlements()
+            let minted = transport.requests(to: "/api/auth/app-store").count
+            XCTAssertEqual(minted, distribution == .appStore ? 1 : 0, "\(distribution)")
+            XCTAssertEqual(store.hasActivePro, distribution == .appStore, "\(distribution)")
+        }
+    }
+
     func testOfflineIgnoresExpiredOrOtherSubscriptions() async {
         let storeKit = FakeStoreKit()
         storeKit.current = [
