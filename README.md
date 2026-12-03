@@ -12,6 +12,7 @@ Public Swift packages for Pixerate accounts on macOS and iOS:
 - Keychain-backed token storage (`KeychainTokenStore`) and in-memory store for tests (`InMemoryTokenStore`)
 - Signed-in user (`AuthUser`) and teams (`Team`, `activeTeam`, `selectTeam(_:)`)
 - Authenticated request builder (`authorizedRequest(path:method:body:)`)
+- Opening the website signed in (`webSignInURL(path:)`): a one-time link to a settings page on pixerate.com, such as the account page, that signs the browser in as the app's account. Open it straight away; the code in its fragment works once, for 60 seconds. Fall back to `webURL(path:)` if it throws.
 - App Store Pro subscriptions without an account (`PixerateStore`, below)
 
 ## PixerateStore
