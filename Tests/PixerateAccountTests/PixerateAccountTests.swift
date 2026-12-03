@@ -459,4 +459,63 @@ extension PixerateAccountTests {
         XCTAssertEqual(client.error, "This sign-in code has expired. Sign in again.")
         XCTAssertFalse(client.isAuthenticated)
     }
+
+    @MainActor
+    func testWebSignInURLAsksWithTheAppKeyAndKeepsTheCodeInTheFragment() async throws {
+        let store = InMemoryTokenStore()
+        store.saveToken("pix_live_app")
+        let client = PixerateAccountClient(baseURL: URL(string: "https://pixerate.test")!, tokenStore: store, session: makeMockSession())
+        MockURLProtocol.requestHandler = { @Sendable request in
+            XCTAssertEqual(request.url?.absoluteString, "https://pixerate.test/api/auth/handoff")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer pix_live_app")
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"url":"https://pixerate.test/auth/handoff#code=abc","expiresAt":"2026-12-03T10:01:00.000Z"}"#.utf8))
+        }
+        let url = try await client.webSignInURL(path: "/settings/account/delete")
+        XCTAssertEqual(url.absoluteString, "https://pixerate.test/auth/handoff#code=abc")
+        XCTAssertNil(url.query)
+        XCTAssertEqual(client.webURL(path: "/settings/account").absoluteString, "https://pixerate.test/settings/account")
+    }
+
+    @MainActor
+    func testWebSignInURLRefusesForeignLinksAndServerRefusals() async throws {
+        let store = InMemoryTokenStore()
+        store.saveToken("pix_live_app")
+        let client = PixerateAccountClient(baseURL: URL(string: "https://pixerate.test")!, tokenStore: store, session: makeMockSession())
+        MockURLProtocol.requestHandler = { @Sendable request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"url":"https://evil.test/auth/handoff#code=abc"}"#.utf8))
+        }
+        do {
+            _ = try await client.webSignInURL()
+            XCTFail("Expected a foreign link to be refused")
+        } catch {}
+
+        MockURLProtocol.requestHandler = { @Sendable request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"error":"Only a Pixerate app that you signed in to can open the website."}"#.utf8))
+        }
+        do {
+            _ = try await client.webSignInURL()
+            XCTFail("Expected the refusal to throw")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Only a Pixerate app that you signed in to can open the website.")
+        }
+    }
+
+    @MainActor
+    func testWebSignInURLNeedsASignedInApp() async {
+        let client = PixerateAccountClient(baseURL: URL(string: "https://pixerate.test")!, tokenStore: InMemoryTokenStore(), session: makeMockSession())
+        MockURLProtocol.requestHandler = { @Sendable request in
+            XCTFail("No request expected")
+            return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        do {
+            _ = try await client.webSignInURL()
+            XCTFail("Expected unauthenticated")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, PixerateAccountError.unauthenticated.localizedDescription)
+        }
+    }
 }

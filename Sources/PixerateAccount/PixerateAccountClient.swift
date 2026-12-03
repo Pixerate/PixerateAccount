@@ -372,6 +372,41 @@ public final class PixerateAccountClient {
         return request
     }
 
+    /**
+     * A link that opens `path` on the website (by default the account page) signed in as this
+     * account. The server trades the app's key for a one-time code that works for 60 seconds and
+     * lives in the link's fragment, so open the link straight away and don't keep it.
+     *
+     * Throws when the app isn't signed in or the server refuses; open the plain page then, where the
+     * person can sign in themselves.
+     */
+    public func webSignInURL(path: String = "/settings/account") async throws -> URL {
+        let body = try JSONSerialization.data(withJSONObject: ["returnTo": path])
+        let req = try authorizedRequest(path: "/api/auth/handoff", method: "POST", body: body)
+        let (data, response) = try await session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let decoded = try? JSONDecoder().decode(WebHandoffResponse.self, from: data)
+        guard (200..<300).contains(status) else {
+            throw PixerateAccountError.httpError(statusCode: status, message: decoded?.error)
+        }
+        // Only ever open the website's own handoff page, whatever the response says.
+        guard let raw = decoded?.url,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == baseURL.scheme?.lowercased(),
+              url.host?.lowercased() == baseURL.host?.lowercased(),
+              url.port == baseURL.port,
+              url.path == "/auth/handoff",
+              url.fragment?.isEmpty == false else {
+            throw PixerateAccountError.httpError(statusCode: status, message: "Pixerate sent an unexpected link.")
+        }
+        return url
+    }
+
+    /// `path` on the website, without signing in: the fallback when `webSignInURL` fails.
+    public func webURL(path: String = "/settings/account") -> URL {
+        endpointURL(path: path)
+    }
+
     public func signOut() {
         cancelSignIn()
         token = nil
@@ -419,4 +454,9 @@ public final class PixerateAccountClient {
         UIApplication.shared.open(url)
         #endif
     }
+}
+
+struct WebHandoffResponse: Decodable {
+    let url: String?
+    let error: String?
 }
