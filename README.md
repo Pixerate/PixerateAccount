@@ -24,7 +24,7 @@ Public Swift packages for Pixerate accounts on macOS and iOS:
 - **Support ID** for Settings (`supportId`, `PixerateSupportIDRow`).
 - **Optional Pixerate account.** `link()` connects the App Store customer to the signed-in account so the purchase shows on the web; a `linkedElsewhere` error means another account has it, so ask before `link(confirmMove: true)`.
 - **Direct downloads never sell.** A Mac app without an App Store receipt is `.direct`: no products, no StoreKit calls, Pro only through sign-in.
-- **Offline.** If the server can't be reached, a verified, unexpired App Store subscription on the device keeps `hasPro` true (`proSource == .offline`). Server features still need the network.
+- **Offline.** If the server can't be reached, a verified, unexpired App Store subscription on the device keeps `hasPro` true (`proSource == .offline`). Server features still need the network, and a customer session: if minting it failed at launch, the next `refreshEntitlements()` or gated request mints it once the network is back (at most every `PixerateStore.sessionRecoveryInterval`), rather than refusing as signed out until a relaunch.
 
 ```swift
 import PixerateAccount

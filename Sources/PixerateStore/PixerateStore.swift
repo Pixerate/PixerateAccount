@@ -126,6 +126,12 @@ public final class PixerateStore {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var hasLoadedEntitlements = false
     @ObservationIgnored private var localTestFamilyShared = false
+    /// When a customer session was last asked for, so a store without one (minting failed at
+    /// launch, usually offline) asks again, but not on every refresh or request.
+    @ObservationIgnored private var lastSessionAttempt: Date?
+
+    /// The least time between two attempts to mint a customer session the store doesn't have.
+    public static let sessionRecoveryInterval: TimeInterval = 30
 
     public init(
         configuration: PixerateStoreConfiguration,
@@ -227,6 +233,7 @@ public final class PixerateStore {
     @discardableResult
     private func ensureCustomerSession(forceNew: Bool = false, userInitiated: Bool = false) async -> Bool {
         if !forceNew, let session, session.isFresh(at: now()) { return true }
+        lastSessionAttempt = now()
         guard let jws = await storeKit.appTransactionJWS() else { return session != nil }
         do {
             let body = try JSONSerialization.data(withJSONObject: ["appTransaction": jws])
@@ -246,6 +253,22 @@ public final class PixerateStore {
             recordNetworkError(error, userInitiated: userInitiated)
             return session != nil
         }
+    }
+
+    /// In the App Store build with no customer session, mints one, at most every
+    /// `sessionRecoveryInterval`. Without this, a launch whose mint failed (no network yet, a
+    /// server error) unlocks Pro from the offline fallback, then refuses every gated request as
+    /// `.signedOut` until the app is relaunched or purchases are restored, even once the
+    /// network is back.
+    @discardableResult
+    private func recoverCustomerSessionIfNeeded() async -> Bool {
+        guard distribution == .appStore, customerToken == nil else { return customerToken != nil }
+        if let last = lastSessionAttempt, now().timeIntervalSince(last) < Self.sessionRecoveryInterval {
+            return false
+        }
+        let recovered = await ensureCustomerSession(userInitiated: false)
+        if recovered { storeLogger.notice("Minted the App Store customer session the store started without") }
+        return recovered && customerToken != nil
     }
 
     // MARK: - Purchases
@@ -350,6 +373,9 @@ public final class PixerateStore {
         needsSubscription = false
         defer { hasLoadedEntitlements = true }
 
+        if customerToken == nil, accountToken == nil {
+            await recoverCustomerSessionIfNeeded()
+        }
         guard customerToken != nil || accountToken != nil else {
             apply(PixerateEntitlements(supportId: session?.customer.supportId, customer: session?.customer))
             // In the App Store build, no customer token means minting it failed (usually no
@@ -468,6 +494,9 @@ public final class PixerateStore {
     /// Sends an entitlement-gated request carrying the App Store customer header (when available)
     /// and the Pixerate account bearer key (when signed in), and returns the response body.
     ///
+    /// In the App Store build without a customer session it first mints one
+    /// (at most every `sessionRecoveryInterval`).
+    ///
     /// Pre-flight checks refuse without hitting the network when:
     /// - `isFeatureEnabled()` returns `false` (`.featureOff`)
     /// - neither an App Store customer session nor a Pixerate account token exists (`.signedOut`)
@@ -485,6 +514,11 @@ public final class PixerateStore {
         isFeatureEnabled: () -> Bool = { true }
     ) async throws -> Data {
         guard isFeatureEnabled() else { throw PixerateRequestRefusal.featureOff }
+        // A store that started without its customer session (offline at launch) gets one now,
+        // then its entitlements from the server rather than the offline fallback
+        if customerToken == nil, accountToken == nil, await recoverCustomerSessionIfNeeded() {
+            await refreshEntitlements()
+        }
         guard customerToken != nil || accountToken != nil else {
             throw PixerateRequestRefusal.signedOut
         }
