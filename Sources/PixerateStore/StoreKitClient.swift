@@ -89,6 +89,9 @@ public enum PixeratePurchaseOutcome: Sendable {
 public protocol PixerateStoreKitClient: Sendable {
     /// The signed `AppTransaction`, or `nil` when the app wasn't installed from the App Store.
     func appTransactionJWS() async -> String?
+    /// Asks the App Store for a fresh `AppTransaction` (`AppTransaction.refresh()`), which can
+    /// show an App Store sign-in, so call it only for something the person started.
+    func refreshedAppTransactionJWS() async -> String?
     func products(for ids: [String]) async throws -> [PixerateStoreProduct]
     func purchase(productId: String) async throws -> PixeratePurchaseOutcome
     func sync() async throws
@@ -97,6 +100,10 @@ public protocol PixerateStoreKitClient: Sendable {
     /// Renewals, Ask to Buy approvals, Family Sharing changes and purchases made on other
     /// devices or outside the app, for as long as the app runs.
     func transactionUpdates() -> AsyncStream<PixerateStoreTransaction>
+}
+
+public extension PixerateStoreKitClient {
+    func refreshedAppTransactionJWS() async -> String? { nil }
 }
 
 /// StoreKit 2.
@@ -109,6 +116,16 @@ public final class LiveStoreKitClient: PixerateStoreKitClient, @unchecked Sendab
     public func appTransactionJWS() async -> String? {
         do {
             let result = try await AppTransaction.shared
+            guard case .verified = result else { return nil }
+            return result.jwsRepresentation
+        } catch {
+            return nil
+        }
+    }
+
+    public func refreshedAppTransactionJWS() async -> String? {
+        do {
+            let result = try await AppTransaction.refresh()
             guard case .verified = result else { return nil }
             return result.jwsRepresentation
         } catch {

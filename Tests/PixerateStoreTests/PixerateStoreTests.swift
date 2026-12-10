@@ -40,6 +40,8 @@ private final class MockTransport: PixerateHTTPTransport, @unchecked Sendable {
 private final class FakeStoreKit: PixerateStoreKitClient, @unchecked Sendable {
     private let lock = NSLock()
     var appTransaction: String? = "app-transaction-jws"
+    var refreshedAppTransaction: String?
+    private(set) var refreshCalls = 0
     var available: [PixerateStoreProduct] = []
     var outcome: PixeratePurchaseOutcome = .cancelled
     var current: [PixerateStoreTransaction] = []
@@ -52,6 +54,10 @@ private final class FakeStoreKit: PixerateStoreKitClient, @unchecked Sendable {
     func appTransactionJWS() async -> String? {
         lock.withLock { appTransactionCalls += 1 }
         return appTransaction
+    }
+    func refreshedAppTransactionJWS() async -> String? {
+        lock.withLock { refreshCalls += 1 }
+        return refreshedAppTransaction
     }
     func products(for ids: [String]) async throws -> [PixerateStoreProduct] {
         record("products")
@@ -659,6 +665,63 @@ final class PixerateStoreTests: XCTestCase {
 
         let explicit = PixerateStoreError.serverRejected(status: 400, code: "invalid_argument", message: "Nope")
         XCTAssertEqual(explicit.errorDescription, "Nope")
+    }
+
+    /// macOS TestFlight builds can't read `AppTransaction`: the purchase itself identifies the customer.
+    func testBuyWithoutAnAppTransactionMintsTheSessionFromThePurchase() async throws {
+        let storeKit = FakeStoreKit()
+        storeKit.appTransaction = nil
+        storeKit.outcome = .purchased(storeKit.transaction(monthly, id: 7))
+        let transport = server()
+        let store = makeStore(storeKit: storeKit, transport: transport)
+        await store.start()
+        XCTAssertTrue(transport.requests(to: "/api/auth/app-store").isEmpty)
+        XCTAssertEqual(storeKit.refreshCalls, 0, "start() never asks the App Store to refresh")
+
+        let bought = await store.buy(monthly)
+
+        XCTAssertTrue(bought)
+        XCTAssertTrue(store.hasPro)
+        XCTAssertNil(store.lastError)
+        XCTAssertEqual(storeKit.refreshCalls, 1, "a purchase tries a refresh first")
+        let mint = try XCTUnwrap(transport.requests(to: "/api/auth/app-store").first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: mint.httpBody ?? Data()) as? [String: String])
+        XCTAssertEqual(body, ["signedTransactionInfo": "tx-jws-7"])
+        XCTAssertEqual(storeKit.events.last, "finish 7")
+    }
+
+    func testBuyPrefersARefreshedAppTransactionOverThePurchase() async throws {
+        let storeKit = FakeStoreKit()
+        storeKit.appTransaction = nil
+        storeKit.refreshedAppTransaction = "refreshed-app-transaction"
+        storeKit.outcome = .purchased(storeKit.transaction(monthly, id: 8))
+        let transport = server()
+        let store = makeStore(storeKit: storeKit, transport: transport)
+        await store.start()
+
+        let bought = await store.buy(monthly)
+
+        XCTAssertTrue(bought)
+        let mint = try XCTUnwrap(transport.requests(to: "/api/auth/app-store").first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: mint.httpBody ?? Data()) as? [String: String])
+        XCTAssertEqual(body, ["appTransaction": "refreshed-app-transaction"])
+    }
+
+    func testRestoreWithoutAnAppTransactionMintsTheSessionFromACurrentSubscription() async throws {
+        let storeKit = FakeStoreKit()
+        storeKit.appTransaction = nil
+        storeKit.current = [storeKit.transaction(yearly, id: 9)]
+        let transport = server(entitlements: [PixerateEntitlement.swashPro])
+        let store = makeStore(storeKit: storeKit, transport: transport)
+        await store.start()
+
+        let restored = await store.restore()
+
+        XCTAssertTrue(restored)
+        let mint = try XCTUnwrap(transport.requests(to: "/api/auth/app-store").last)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: mint.httpBody ?? Data()) as? [String: String])
+        XCTAssertEqual(body, ["signedTransactionInfo": "tx-jws-9"])
+        XCTAssertEqual(transport.requests(to: "/api/billing/apple/verify").count, 1)
     }
 
     func testCustomerSessionFailureDuringBuySetsCustomerSessionUnavailable() async {

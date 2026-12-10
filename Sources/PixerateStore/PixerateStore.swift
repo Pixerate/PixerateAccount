@@ -231,12 +231,29 @@ public final class PixerateStore {
 
     /// Mints (or reuses) the App Store customer token. Returns whether one is available.
     @discardableResult
-    private func ensureCustomerSession(forceNew: Bool = false, userInitiated: Bool = false) async -> Bool {
+    ///
+    /// Without an `AppTransaction` (macOS TestFlight builds can't read one), a user-initiated
+    /// call asks the App Store to refresh it, then falls back to `transactionJWS`: a signed
+    /// purchase whose `appTransactionId` identifies the same customer on the server.
+    private func ensureCustomerSession(
+        forceNew: Bool = false,
+        userInitiated: Bool = false,
+        transactionJWS: String? = nil
+    ) async -> Bool {
         if !forceNew, let session, session.isFresh(at: now()) { return true }
         lastSessionAttempt = now()
-        guard let jws = await storeKit.appTransactionJWS() else { return session != nil }
+        var proof: [String: String]?
+        if let jws = await storeKit.appTransactionJWS() {
+            proof = ["appTransaction": jws]
+        } else if userInitiated, let jws = await storeKit.refreshedAppTransactionJWS() {
+            proof = ["appTransaction": jws]
+        } else if let transactionJWS {
+            storeLogger.notice("No AppTransaction; identifying the App Store customer from a signed transaction")
+            proof = ["signedTransactionInfo": transactionJWS]
+        }
+        guard let proof else { return session != nil }
         do {
-            let body = try JSONSerialization.data(withJSONObject: ["appTransaction": jws])
+            let body = try JSONSerialization.data(withJSONObject: proof)
             let (data, http) = try await transport.send(request(PixerateStoreAPI.appStoreSessionPath, method: "POST", body: body))
             guard (200..<300).contains(http.statusCode) else {
                 recordError(rejection(http.statusCode, data, path: PixerateStoreAPI.appStoreSessionPath), userInitiated: userInitiated)
@@ -335,7 +352,8 @@ public final class PixerateStore {
             return true
         }
 
-        guard await ensureCustomerSession(userInitiated: userInitiated), let session else {
+        guard await ensureCustomerSession(userInitiated: userInitiated, transactionJWS: transaction.jwsRepresentation),
+              let session else {
             recordError(.customerSessionUnavailable, userInitiated: userInitiated)
             return false
         }
