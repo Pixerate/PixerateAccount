@@ -132,7 +132,7 @@ public struct PixerateProPaywall: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(product.displayName)
                             if product.isFamilyShareable {
-                                Text("Shared with your family").font(.caption).foregroundStyle(.secondary)
+                                Text("Shared with your family").font(.caption).opacity(0.85)
                             }
                         }
                         Spacer()
@@ -140,7 +140,8 @@ public struct PixerateProPaywall: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                // Filled with the accent colour: grey bordered buttons read as rows, not as ways to subscribe
+                .buttonStyle(PlanButtonStyle())
                 .disabled(store.isPurchasing)
             }
             Text("Subscriptions renew automatically until cancelled in your Apple Account settings.")
@@ -164,6 +165,22 @@ public struct PixerateProPaywall: View {
         case .plan: return "Included with your team's plan"
         case .offline: return "Subscribed (can't reach Pixerate right now)"
         }
+    }
+}
+
+/// A plan's subscribe button: filled with the accent colour, white text, dimmed when pressed or
+/// disabled, so each plan reads as something to click.
+private struct PlanButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .opacity(!isEnabled ? 0.5 : configuration.isPressed ? 0.8 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
