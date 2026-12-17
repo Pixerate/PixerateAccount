@@ -107,7 +107,8 @@ final class PixerateStoreTests: XCTestCase {
         distribution: PixerateDistribution = .appStore,
         account: PixerateAccountClient? = nil,
         sessionStore: InMemoryCustomerSessionStore = InMemoryCustomerSessionStore(),
-        now: Date = Date(timeIntervalSince1970: 1_800_000_000)
+        now: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        client: String? = nil
     ) -> PixerateStore {
         PixerateStore(
             configuration: PixerateStoreConfiguration(
@@ -115,7 +116,8 @@ final class PixerateStoreTests: XCTestCase {
                 productIds: [monthly, yearly],
                 appEntitlement: PixerateEntitlement.swashPro,
                 bundleIdentifier: "com.pixerate.test",
-                distributionMode: .fixed(distribution)
+                distributionMode: .fixed(distribution),
+                client: client
             ),
             account: account,
             storeKit: storeKit,
@@ -1081,4 +1083,26 @@ final class PixerateStoreTests: XCTestCase {
         XCTAssertFalse(unauthEnv.account.isAuthenticated)
         XCTAssertFalse(unauthEnv.store.hasPro)
     }
+
+    func testEveryRequestNamesTheClientWhenOneIsSet() async throws {
+        let storeKit = FakeStoreKit()
+        let transport = server()
+        let store = makeStore(storeKit: storeKit, transport: transport, client: "jazzpaint")
+        await store.start()
+
+        XCTAssertFalse(transport.requests.isEmpty)
+        for request in transport.requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Pixerate-Client"), "jazzpaint", request.url?.path ?? "")
+        }
+        let signed = try store.authorizedRequest(path: "/api/agent/paint-lead", body: Data("{}".utf8))
+        XCTAssertEqual(signed.value(forHTTPHeaderField: "X-Pixerate-Client"), "jazzpaint")
+    }
+
+    func testNoClientSendsNoHeader() async throws {
+        let transport = server()
+        let store = makeStore(storeKit: FakeStoreKit(), transport: transport)
+        await store.start()
+        XCTAssertTrue(transport.requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Pixerate-Client") == nil })
+    }
+
 }

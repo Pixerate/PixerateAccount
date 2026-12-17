@@ -57,6 +57,10 @@ public struct PixerateStoreConfiguration: Sendable {
     /// When `true`, verified StoreKit transactions from Xcode's local `.storekit` test environment
     /// (`Transaction.Environment.xcode`) unlock Pro locally without sending JWS to the server.
     public var trustLocalTestTransactions: Bool
+    /// Which app is calling, sent as `X-Pixerate-Client` on every request so the server's
+    /// telemetry can tell the apps apart. A `ServiceClient` value from `@pixerate/schemas`,
+    /// such as `"swash"` or `"jazzpaint"`. `nil` sends no header (the server then assumes `pixerate`).
+    public var client: String?
 
     public init(
         baseURL: URL = PixerateServerDefaults.defaultBaseURL,
@@ -64,7 +68,8 @@ public struct PixerateStoreConfiguration: Sendable {
         appEntitlement: String,
         bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "com.pixerate.app",
         distributionMode: PixerateDistributionMode = .automatic,
-        trustLocalTestTransactions: Bool = Self.defaultTrustLocalTestTransactions
+        trustLocalTestTransactions: Bool = Self.defaultTrustLocalTestTransactions,
+        client: String? = nil
     ) {
         self.baseURL = baseURL
         self.productIds = productIds
@@ -72,6 +77,7 @@ public struct PixerateStoreConfiguration: Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.distributionMode = distributionMode
         self.trustLocalTestTransactions = trustLocalTestTransactions
+        self.client = client
     }
 
     /// Resolves the Pixerate server base URL in precedence order:
@@ -110,4 +116,5 @@ enum PixerateStoreAPI {
     static let entitlementsPath = "/api/me/entitlements"
     static let linkPath = "/api/app-store/link"
     static let customerHeader = "X-Pixerate-App-Store-Customer"
+    static let clientHeader = "X-Pixerate-Client"
 }
