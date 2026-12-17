@@ -648,6 +648,7 @@ public final class PixerateStore {
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        if let client = configuration.client { req.setValue(client, forHTTPHeaderField: PixerateStoreAPI.clientHeader) }
         req.httpBody = body
         return req
     }
